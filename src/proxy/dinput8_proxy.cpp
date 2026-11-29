@@ -22,9 +22,9 @@
 #include <unordered_map>
 
 #ifdef EVR_PUBLIC
-#define EVR_VERSION "1.2.0"
+#define EVR_VERSION "1.3.1"
 #else
-#define EVR_VERSION "1.2.0"
+#define EVR_VERSION "1.3.1"
 #endif
 #include "xr.h"
 
@@ -496,6 +496,20 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID reserved) {
         { bool a = patch_iat(GetModuleHandleA(nullptr), "USER32.dll", "GetCursorPos", (void*)&Hk_GetCursorPos, (void**)&real_GetCursorPos);
           bool b = patch_iat(GetModuleHandleA(nullptr), "USER32.dll", "SetCursorPos", (void*)&Hk_SetCursorPos, (void**)&real_SetCursorPos);
           vlog("IAT hook USER32!GetCursorPos %s, SetCursorPos %s (menu cursor reach)", a ? "OK" : "FAILED", b ? "OK" : "FAILED"); }
+#ifndef EVR_PUBLIC
+        {   // v1.3.0: optional DLSS 5 NR. ReShade is registered as an implicit Vulkan layer that is enabled ONLY by this env var,
+            // so it never loads into other Vulkan apps and the game's own DISABLE_VK_LAYER_reshade_1 kill-list does not apply.
+            const std::string f = g_vrdir + "\\vr.ini";
+            const int on = (int)GetPrivateProfileIntA("vr", "dlss5_layer", 0, f.c_str());
+            if (on) {
+                char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
+                std::string gd(exe); gd = gd.substr(0, gd.find_last_of("\\/"));
+                SetEnvironmentVariableA("ENABLE_EVR_RESHADE_LAYER", "1");
+                SetEnvironmentVariableA("RESHADE_BASE_PATH_OVERRIDE", gd.c_str());   // ReShade.ini + add-ons from the game folder
+            }
+            vlog("[dlss5] dlss5_layer=%d -> ReShade Vulkan layer %s", on, on ? "ENABLED for this process" : "off");
+        }
+#endif
         vlog("vulkan-1.dll already loaded: %s", GetModuleHandleA("vulkan-1.dll") ? "yes" : "no");
     } else if (reason == DLL_PROCESS_DETACH) {
         vlog("detach, frames=%llu xr_down=%d process_exit=%d", (unsigned long long)g_frame.load(), (int)xr_is_down(), reserved != nullptr);

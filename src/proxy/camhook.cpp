@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cstddef>
 #include <initializer_list>
+#include "r1_optchain.h"   // R1: optional-hook chain seam (staged at src/proxy/r1_optchain.h)
 
 void vlog(const char* fmt, ...);
 double now_s();
@@ -82,6 +83,24 @@ uint32_t find_sig(uint8_t* exe, const Sig& s, int* len_out, bool* dupes) {
     for (uint32_t r = tlo; r + n <= thi; ++r) {
         if (exe[r] != b[0] || !match_at(exe + r, b, m, n)) continue;
         if (found) { *dupes = true; return 0; }
+        found = r;
+    }
+    return found;
+}
+// R1: unique FULL scan for the three optional a07fae72 locators (FOV / projection / source).
+// find_sig() returns a former-hint match immediately, so a second match can stay invisible.
+// These three sites must be all-or-nothing per hook, so the whole .text is always walked and >1
+// match means "duplicate" (rva 0, *dupes = true) instead of silently taking the hint match.
+uint32_t find_sig_unique(uint8_t* exe, const Sig& s, int* len_out, bool* dupes) {
+    uint8_t b[256]; bool m[256]; int n = parse_sig(s.hex, b, m); *len_out = n; *dupes = false;
+    if (n <= 0) return 0;
+    auto nt = (IMAGE_NT_HEADERS*)(exe + ((IMAGE_DOS_HEADER*)exe)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    uint32_t tlo = sec->VirtualAddress, thi = sec->VirtualAddress + sec->Misc.VirtualSize;
+    uint32_t found = 0;
+    for (uint32_t r = tlo; r + (uint32_t)n <= thi; ++r) {
+        if (exe[r] != b[0] || !match_at(exe + r, b, m, n)) continue;
+        if (found) { *dupes = true; return 0; }      // a former-hint match does not hide a second hit
         found = r;
     }
     return found;
@@ -213,8 +232,24 @@ void __fastcall view_post(int64_t* out) {
 uint8_t* g_trampA = nullptr; uint8_t* g_trampB = nullptr; bool g_viewok = false;
 // S8b render-FOV hook (v1.0): 0x3a8a69 copies CamObj+0x20c4 -> frame camera record [r14+0x4c] (consumed by the renderer).
 // 0x20c4 itself is rewritten every frame at 0x855021 from CamObj-0x18, so the record is the only reliable place.
-const Sig kFovSig = {"8b 88 a4 14 00 00 41 89 4e 48 48 8b 85 b8 05 00 00 8b 88 c4 20 00 00 41 89 4e 4c 48 8b 85 b8 05 00 00", 0x3a8a58};
-const uint32_t kFovSiteOff = 0x11, kFovLen = 17, kFovKeep = 10;   // site = mov ecx,[rax+20c4] (6) + mov [r14+4c],ecx (4) + mov rax,[rbp+5b8] (7)
+// Locator masks the two outer-object pointer-field disp32 spans and runs a hint-free full scan; fov_site_ok then
+// rejects duplicates, split loads and unknown layouts instead of trusting the first masked match.
+// 0x5b8 = pre-hotfix layout, 0x5c8 = current layout (rbp = outer-object pointer, not a stack slot).
+const Sig kFovSig = {"8b 88 a4 14 00 00 41 89 4e 48 48 8b 85 ?? ?? ?? ?? 8b 88 c4 20 00 00 41 89 4e 4c 48 8b 85 ?? ?? ?? ??", 0};
+const uint32_t kFovSiteOff = 0x11, kFovLen = 17, kFovKeep = 10;   // site = mov ecx,[rax+20c4] (6) + mov [r14+4c],ecx (4) + mov rax,[rbp+disp32] (7)
+// FOV-only layout guard. The masked bytes may match any equal disp32 pair, so only reviewed outer-object
+// pointer fields are accepted and the keep/replay block must stay byte-exact. Fails closed on truncation.
+bool fov_site_ok(const uint8_t* sig, size_t available) {
+    if (!sig || available < 34) return false;                       // truncation / null -> fail closed
+    uint32_t d0 = 0, d1 = 0;
+    memcpy(&d0, sig + 13, 4); memcpy(&d1, sig + 30, 4);              // the two masked disp32 spans
+    if (d0 != d1) return false;                                     // split loads -> two different fields
+    if (d0 != 0x5b8u && d0 != 0x5c8u) return false;                  // unknown-equal layout rejected
+    static const uint8_t keep10[10] = {0x8b, 0x88, 0xc4, 0x20, 0x00, 0x00, 0x41, 0x89, 0x4e, 0x4c};
+    if (memcmp(sig + 17, keep10, sizeof(keep10)) != 0) return false;   // field drift 0x20c4 / [r14+0x4c]
+    const uint8_t* replay = sig + 27;                               // 7B replay: mov rax,[rbp+disp0]
+    return replay[0] == 0x48 && replay[1] == 0x8b && replay[2] == 0x85;
+}
 volatile LONG g_fov_bits = 0; volatile LONG64 g_fov_hits = 0; volatile uint64_t g_fov_rec = 0;
 // S8b-2 GPU projection (run 28 HW-BP): 0x8558d0 per render frame loads FOV (CamObj-0x18 = big+0x4672e8), near/far, aspect=w/h
 // -> call 0xf4e5e0 (perspective: tanf(fov/2), m00=1/tan/aspect, m11=1/tan). Site: movss xmm1,[r14+0x4672e8] (9) + xorps xmm2,xmm2 (3) + mov eax,ebx (2)
@@ -348,6 +383,104 @@ bool dlss_install_at(uint8_t* exe) {
     return true;
 }
 
+namespace {   // R1 seam backend: internal linkage, no new exported symbols
+// ---- R1: optional FOV / projection / source backend (build a07fae72) ---------------------
+// camhook_optional_chain() (r1_optchain.h) owns the control flow: it walks FOV -> projection ->
+// source in the original order and lets every reachable site have its own attempt. This backend
+// only answers the three questions per hook - where is it (unique full scan), does its layout
+// pass the guard, did write_jmp succeed - and keeps the trampoline bytes and globals unchanged.
+struct OptRealCtx { uint8_t* exe; };
+
+uint32_t opt_locate(void* ctx, CamOptHook h, int* len_out, bool* dupes) {
+    uint8_t* exe = ((OptRealCtx*)ctx)->exe;
+    switch (h) {
+    case kCamOptFov:  return find_sig_unique(exe, kFovSig, len_out, dupes);
+    case kCamOptProj: return find_sig_unique(exe, kProjSig, len_out, dupes);
+    case kCamOptSrc:  return find_sig_unique(exe, kSrcSig, len_out, dupes);
+    }
+    *len_out = 0; *dupes = false; return 0;
+}
+
+// Guard first (FOV only), then the unchanged trampoline emit + write_jmp. The returned outcome is
+// scoped to this hook: a layout rejection or a failed patch never cancels a sibling.
+CamOptOutcome opt_install(void* ctx, CamOptHook h, uint32_t rva, int sig_len) {
+    uint8_t* exe = ((OptRealCtx*)ctx)->exe;
+    if (h == kCamOptFov) {
+        if (!fov_site_ok(exe + rva, (size_t)sig_len)) return kCamOptLayoutRejected;
+        uint8_t* sf = exe + rva + kFovSiteOff;
+        g_trampF = g_tramp + 1024;
+        { Emit e{g_trampF};
+          memcpy(e.p, sf, kFovKeep); e.p += kFovKeep;                               // original: ecx = fov; [r14+0x4c] = ecx
+          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);       // pushfq; push rax; mov rax,&bits
+          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x04, 0x41, 0x89, 0x46, 0x4c});      // mov eax,[rax]; test; jz +4; mov [r14+0x4c],eax
+          e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_hits); e.b({0xf0, 0x48, 0xff, 0x00});   // lock inc qword [rax]
+          e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_rec); e.b({0x4c, 0x89, 0x30});           // mov [rax], r14 (frame camera record, for HW-BP)
+          e.b({0x58, 0x9d});                                                       // pop rax; popfq
+          memcpy(e.p, sf + kFovKeep, kFovLen - kFovKeep); e.p += kFovLen - kFovKeep; // mov rax,[rbp+0x5b8]
+          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(sf + kFovLen)); }
+        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
+        g_fovok = write_jmp(sf, kFovLen, g_trampF);
+        return g_fovok ? kCamOptInstalled : kCamOptPatchFailed;
+    }
+    if (h == kCamOptProj) {
+        uint8_t* sp = exe + rva + kProjSiteOff;
+        g_trampP = g_tramp + 1280;
+        { Emit e{g_trampP};
+          memcpy(e.p, sp, kProjKeep); e.p += kProjKeep;                             // movss xmm1, fov
+          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);
+          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x04, 0x66, 0x0f, 0x6e, 0xc8});      // mov eax,[rax]; test; jz +4; movd xmm1,eax
+          e.b({0x48, 0xb8}); e.q((uint64_t)&g_proj_hits); e.b({0xf0, 0x48, 0xff, 0x00});
+          e.b({0x48, 0xb8}); e.q((uint64_t)&g_proj_dst); e.b({0x48, 0x89, 0x08});          // mov [rax], rcx (= rsi+0x40, projection matrix dst)
+          e.b({0x58, 0x9d});
+          memcpy(e.p, sp + kProjKeep, kProjLen - kProjKeep); e.p += kProjLen - kProjKeep;   // xorps xmm2,xmm2; mov eax,ebx
+          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(sp + kProjLen)); }
+        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
+        g_projok = write_jmp(sp, kProjLen, g_trampP);
+        return g_projok ? kCamOptInstalled : kCamOptPatchFailed;
+    }
+    if (h == kCamOptSrc) {
+        uint8_t* ss = exe + rva + kSrcSiteOff;
+        g_trampS = g_tramp + 1536;
+        { Emit e{g_trampS};
+          memcpy(e.p, ss, kSrcKeep); e.p += kSrcKeep;                               // movsd [r13+4672d8],xmm1; movss [r13+4672e8],xmm6
+          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);
+          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x07, 0x41, 0x89, 0x85, 0xe8, 0x72, 0x46, 0x00});   // jz +7; mov [r13+0x4672e8],eax
+          e.b({0x48, 0xb8}); e.q((uint64_t)&g_src_hits); e.b({0xf0, 0x48, 0xff, 0x00});
+          e.b({0x58, 0x9d});
+          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(ss + kSrcBack)); }          // original jmp 0x86f8ef
+        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
+        g_srcok = write_jmp(ss, kSrcLen, g_trampS);
+        return g_srcok ? kCamOptInstalled : kCamOptPatchFailed;
+    }
+    return kCamOptPatchFailed;
+}
+
+// Per-hook install messages only: wording and schema of the three original lines are preserved.
+// An outcome is an install result, not a hit count and not evidence of an effective override.
+void opt_log_chain(const CamOptChain& r) {
+    const CamOptAttempt& f = r.hook[kCamOptFov];
+    const CamOptAttempt& p = r.hook[kCamOptProj];
+    const CamOptAttempt& s = r.hook[kCamOptSrc];
+    if (f.outcome == kCamOptSigDuplicate || f.outcome == kCamOptSigMissing)
+        vlog("[hook] render-fov signature MISMATCH%s -> FOV override unavailable", f.dupes ? " (duplicate in full scan)" : "");
+    else if (f.outcome == kCamOptLayoutRejected)
+        vlog("[hook] render-fov layout guard REJECTED at exe+0x%x (masked pointer-field spans) -> FOV override unavailable", (unsigned)f.sig_rva);
+    else
+        vlog("[hook] render-fov hook %s: site exe+0x%x -> [r14+0x4c]", f.outcome == kCamOptInstalled ? "INSTALLED" : "FAILED",
+             (unsigned)(f.sig_rva + kFovSiteOff));
+    if (p.outcome == kCamOptSigDuplicate || p.outcome == kCamOptSigMissing)
+        vlog("[hook] projection signature MISMATCH%s", p.dupes ? " (duplicate)" : "");
+    else
+        vlog("[hook] projection-fov hook %s: site exe+0x%x (perspective builder 0xf4e5e0)", p.outcome == kCamOptInstalled ? "INSTALLED" : "FAILED",
+             (unsigned)(p.sig_rva + kProjSiteOff));
+    if (s.outcome == kCamOptSigDuplicate || s.outcome == kCamOptSigMissing)
+        vlog("[hook] fov-source signature MISMATCH%s", s.dupes ? " (duplicate)" : "");
+    else
+        vlog("[hook] fov-source hook %s: site exe+0x%x -> [r13+0x4672e8]", s.outcome == kCamOptInstalled ? "INSTALLED" : "FAILED",
+             (unsigned)(s.sig_rva + kSrcSiteOff));
+}
+}  // namespace
+
 bool camhook_install_at(uint8_t* exe) {
     if (g_installed) return true;
     const Build* bd = nullptr; uint32_t sig_rva = 0; int siglen = 0;
@@ -417,53 +550,14 @@ bool camhook_install_at(uint8_t* exe) {
         vlog("[hook] view hooks %s: A exe+0x%x (mat2quat exe+0x%x) B exe+0x%x", g_viewok ? "INSTALLED" : "FAILED", (uint32_t)(sa - exe),
              (uint32_t)((uint8_t*)g_mat2quat - exe), (uint32_t)(sb - exe));
     }
-    if (strcmp(bd->cf.build, "a07fae72") == 0) {   // ---- S8b render FOV
-        int lf = 0; bool df = false; uint32_t rf = find_sig(exe, kFovSig, &lf, &df);
-        if (!rf) { vlog("[hook] render-fov signature MISMATCH%s -> FOV override unavailable", df ? " (duplicate)" : ""); return true; }
-        uint8_t* sf = exe + rf + kFovSiteOff;
-        g_trampF = g_tramp + 1024;
-        { Emit e{g_trampF};
-          memcpy(e.p, sf, kFovKeep); e.p += kFovKeep;                               // original: ecx = fov; [r14+0x4c] = ecx
-          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);       // pushfq; push rax; mov rax,&bits
-          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x04, 0x41, 0x89, 0x46, 0x4c});      // mov eax,[rax]; test; jz +4; mov [r14+0x4c],eax
-          e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_hits); e.b({0xf0, 0x48, 0xff, 0x00});   // lock inc qword [rax]
-          e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_rec); e.b({0x4c, 0x89, 0x30});           // mov [rax], r14 (frame camera record, for HW-BP)
-          e.b({0x58, 0x9d});                                                       // pop rax; popfq
-          memcpy(e.p, sf + kFovKeep, kFovLen - kFovKeep); e.p += kFovLen - kFovKeep; // mov rax,[rbp+0x5b8]
-          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(sf + kFovLen)); }
-        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
-        g_fovok = write_jmp(sf, kFovLen, g_trampF);
-        vlog("[hook] render-fov hook %s: site exe+0x%x -> [r14+0x4c]", g_fovok ? "INSTALLED" : "FAILED", (uint32_t)(sf - exe));
-        int lp = 0; bool dp = false; uint32_t rp = find_sig(exe, kProjSig, &lp, &dp);
-        if (!rp) { vlog("[hook] projection signature MISMATCH%s", dp ? " (duplicate)" : ""); return true; }
-        uint8_t* sp = exe + rp + kProjSiteOff;
-        g_trampP = g_tramp + 1280;
-        { Emit e{g_trampP};
-          memcpy(e.p, sp, kProjKeep); e.p += kProjKeep;                             // movss xmm1, fov
-          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);
-          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x04, 0x66, 0x0f, 0x6e, 0xc8});      // mov eax,[rax]; test; jz +4; movd xmm1,eax
-          e.b({0x48, 0xb8}); e.q((uint64_t)&g_proj_hits); e.b({0xf0, 0x48, 0xff, 0x00});
-          e.b({0x48, 0xb8}); e.q((uint64_t)&g_proj_dst); e.b({0x48, 0x89, 0x08});          // mov [rax], rcx (= rsi+0x40, projection matrix dst)
-          e.b({0x58, 0x9d});
-          memcpy(e.p, sp + kProjKeep, kProjLen - kProjKeep); e.p += kProjLen - kProjKeep;   // xorps xmm2,xmm2; mov eax,ebx
-          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(sp + kProjLen)); }
-        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
-        g_projok = write_jmp(sp, kProjLen, g_trampP);
-        vlog("[hook] projection-fov hook %s: site exe+0x%x (perspective builder 0xf4e5e0)", g_projok ? "INSTALLED" : "FAILED", (uint32_t)(sp - exe));
-        int ls = 0; bool ds = false; uint32_t rs = find_sig(exe, kSrcSig, &ls, &ds);
-        if (!rs) { vlog("[hook] fov-source signature MISMATCH%s", ds ? " (duplicate)" : ""); return true; }
-        uint8_t* ss = exe + rs + kSrcSiteOff;
-        g_trampS = g_tramp + 1536;
-        { Emit e{g_trampS};
-          memcpy(e.p, ss, kSrcKeep); e.p += kSrcKeep;                               // movsd [r13+4672d8],xmm1; movss [r13+4672e8],xmm6
-          e.b({0x9c, 0x50}); e.b({0x48, 0xb8}); e.q((uint64_t)&g_fov_bits);
-          e.b({0x8b, 0x00, 0x85, 0xc0, 0x74, 0x07, 0x41, 0x89, 0x85, 0xe8, 0x72, 0x46, 0x00});   // jz +7; mov [r13+0x4672e8],eax
-          e.b({0x48, 0xb8}); e.q((uint64_t)&g_src_hits); e.b({0xf0, 0x48, 0xff, 0x00});
-          e.b({0x58, 0x9d});
-          e.b({0xff, 0x25, 0, 0, 0, 0}); e.q((uint64_t)(ss + kSrcBack)); }          // original jmp 0x86f8ef
-        FlushInstructionCache(GetCurrentProcess(), g_tramp, 4096);
-        g_srcok = write_jmp(ss, kSrcLen, g_trampS);
-        vlog("[hook] fov-source hook %s: site exe+0x%x -> [r13+0x4672e8]", g_srcok ? "INSTALLED" : "FAILED", (uint32_t)(ss - exe));
+    if (strcmp(bd->cf.build, "a07fae72") == 0) {   // ---- S8b render FOV / projection / source (independent optional hooks)
+        // R1: FOV, projection and source are resolved, validated and patched independently, in this
+        // order. A missing, duplicated, guard-rejected or unpatched site makes only that hook
+        // unavailable; a located sibling still gets its own attempt. g_fov_bits is not touched here:
+        // it stays 0 until xr.cpp publishes an override, and camhook_fov_ok() is still fov && proj.
+        OptRealCtx octx{exe};
+        const CamOptOps ops = {&opt_locate, &opt_install};
+        opt_log_chain(camhook_optional_chain(&octx, ops));
     }
     return true;
 }

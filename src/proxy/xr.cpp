@@ -7,6 +7,9 @@
 #include <windows.h>
 #include "xr.h"
 #include "post_comp.h"
+#include "r2_projsel.h"   // R2: one projection selector for the composed layer and the [vr] diagnostic
+#include "r3_waitscope.h"   // R3: incoming wait-stage scope as a tested, Vulkan-free policy helper
+#include "r4_fovrestore.h"  // R4: owner-bound original FOV snapshot and safe restore policy
 #include "mvfix.h"   // v1.1.1: CAS + colour post pass (SPIR-V from shaders/post.comp via tools/spv2h.py)
 #define XR_NO_PROTOTYPES
 #define XR_USE_GRAPHICS_API_VULKAN
@@ -21,6 +24,12 @@
 #include <cstdarg>
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
+
+// R3: r3_waitscope.h keeps the stage bits as plain integers so the identical policy compiles in the CPU test; pin
+// them to the real Vulkan enums here, where the Vulkan header is in scope, so a drift cannot pass silently.
+static_assert(r3ws::kTransfer == (uint32_t)VK_PIPELINE_STAGE_TRANSFER_BIT, "r3_waitscope.h: TRANSFER stage bit drifted");
+static_assert(r3ws::kComputeShader == (uint32_t)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, "r3_waitscope.h: COMPUTE stage bit drifted");
+static_assert(sizeof(VkPipelineStageFlags) == sizeof(uint32_t), "r3_waitscope.h: stage-mask element width drifted");
 
 void vlog(const char* fmt, ...);
 double now_s();
@@ -63,7 +72,7 @@ PFN_xrGetInstanceProcAddr xrGIPA = nullptr;
 VK_FUNCS(VDECL)
 
 constexpr int kSlots = 6;
-constexpr int kNumActs = 27, kOW = 768, kOH = 96;   // hotkey actions; OSD panel texture
+constexpr int kNumActs = 30, kOW = 768, kOH = 96;   // hotkey actions; OSD panel texture
 struct Slot { VkCommandBuffer cb = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; VkSemaphore sem = VK_NULL_HANDLE; bool used = false; };
 struct GameSc { uint32_t w = 0, h = 0; VkFormat fmt = VK_FORMAT_UNDEFINED; std::vector<VkImage> imgs; };
 
@@ -77,18 +86,27 @@ struct State {
     // S8a pair-lock: second left-eye swapchain (L of pair p goes to xscL[p&1]) so the previous complete pair stays submittable
     XrSwapchain xsc2 = XR_NULL_HANDLE; std::vector<VkImage> ximgs2;
     int pair_lock = 1; XrView pair_views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}}; uint64_t hpair[16] = {};
-    uint64_t Lpid = ~0ull; XrSwapchain Lsc = XR_NULL_HANDLE; XrPosef Lpose = {}; bool cvalid = false; XrSwapchain cLsc = XR_NULL_HANDLE; XrPosef cLpose = {}, cRpose = {};
+    uint64_t Lpid = ~0ull; uint64_t Lepoch = ~0ull; XrSwapchain Lsc = XR_NULL_HANDLE; XrPosef Lpose = {}; bool cvalid = false; XrSwapchain cLsc = XR_NULL_HANDLE; XrPosef cLpose = {}, cRpose = {};
     uint64_t pairs_ok = 0, pairs_broken = 0, pair_holds = 0;
     // S8a-2: one XR frame per PAIR -> the L present skips xrWaitFrame/Begin/End, game free-runs at 2x HMD rate
     int layer_eyefov = 1; bool efov_ok = false; XrFovf efov[2] = {};
     // v1.1.1 post pass (S12): game image -> CAS/colour compute -> pimg (UNORM) -> bitwise copy to the XR swapchain
     uint64_t dlss_eq = 0, dlss_ne = 0, dlss_calls_prev = 0;
     int dlss_fix = 1;
+    int menu_deg = 60, menu_shape = 0;   // v1.2.1: menu/inventory virtual screen: horizontal angle; shape 0 frame, 1 4:3, 2 16:10, 3 16:9 (centre crop)
+    volatile float menu_keep = 1.f;      // visible fraction of the frame height (cursor mapping)
     int post_sharp = 0, post_contrast = 100, post_sat = 100, post_bright = 100; bool pfailed = false; uint64_t post_frames = 0;
     VkShaderModule psm = VK_NULL_HANDLE; VkDescriptorSetLayout pdsl = VK_NULL_HANDLE; VkPipelineLayout ppl = VK_NULL_HANDLE; VkPipeline ppipe = VK_NULL_HANDLE;
     VkDescriptorPool ppool = VK_NULL_HANDLE; VkImage pimg = VK_NULL_HANDLE; VkImageView pview = VK_NULL_HANDLE; uint32_t pw = 0, ph = 0;
     VkImage pkey = VK_NULL_HANDLE; std::vector<VkDescriptorSet> pds;
-    int mat_proj = 1; float mat_tu = 0.f, mat_tr = 0.f; int cam_dist_pct = 100; float cam_dist = 0.f; int pair_rate = 1; bool pairing_prev = false, cur_last = true; XrTime last_pdt = 0; XrDuration last_period = 13888888; uint64_t xr_skips = 0, xr_ends = 0;   // S6: right-eye swapchain (xsc = left / mono)
+    int mat_proj = 1; int cam_dist_pct = 100; float cam_dist = 0.f; int pair_rate = 1; bool pairing_prev = false, cur_last = true; XrTime last_pdt = 0; XrDuration last_period = 13888888; uint64_t xr_skips = 0, xr_ends = 0;   // S6: right-eye swapchain (xsc = left / mono)
+    // R2: present-thread-only projection provenance. `psel` is the freshness state (epoch + accounted count), `psel_out`
+    // this present's decision, `cpair` the frustum of the last COMPLETED pair with the epoch it completed in, `sclife`
+    // the last observed game-swapchain identity (a boundary is a change, not ring membership). `u` is the diagnostic
+    // sample: ONE commit per present, only for a layer actually submitted with ordinary XR_SUCCESS.
+    r2ps::State psel; r2ps::Sel psel_out; r2ps::Pair cpair; r2ps::ScLife sclife;
+    uint64_t psel_epoch = 0; bool psel_cur = false, psel_cur_init = false;
+    r2ps::DiagSample u;
     VkInstance vki = VK_NULL_HANDLE; PFN_vkGetInstanceProcAddr gipa = nullptr; VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice dev = VK_NULL_HANDLE; VkCommandPool pool = VK_NULL_HANDLE; Slot slots[kSlots]; int slot = 0;
     std::map<VkQueue, std::pair<uint32_t, uint32_t>> queues; VkQueue q = VK_NULL_HANDLE; uint32_t qfam = 0, qidx = 0;
@@ -109,6 +127,7 @@ struct State {
     // S7 FOV: fov_off = CamObj float field with the game's projection FOV (rad), found by PageDown dump-diff; override = HMD FOV
     uint32_t fov_off = 0, fov_off_ini = 0; int fov_mode = 0 /*0 = fov field only, 1 = + setting + copies*/; int fov_axis = 0 /*0 vertical, 1 horizontal*/, fov_ovr = 0, fov_pct = 100;
     float hfov[16] = {}; bool fov_written = false; float fov_game = 1.1345f, hmd_tu = 1.f, hmd_tr = 1.f; bool hmd_fov_ok = false;
+    r4fov::State r4_fov = {};   // R4: owner-bound original FOV snapshot and restore tracking
     std::vector<uint8_t> dump_prev; int dump_n = 0;
     // S8 head mode: 1 = view (head rotates the view about the camera, position from mouse angles), 0 = orbit (legacy: head -> orbit angles)
     int head_mode = 1, head_pos = 0, head_look = 0; bool pos_centered = false;   // head_look 0 = mouse-only stereo screen (world-locked), 1 = head rotates the view
@@ -240,6 +259,7 @@ bool cursor_state(float& px_x, float& px_y, float& m_per_px) {
 // vr.ini force_window=WxH (0 = off). Subclass the game window: WM_GETMINMAXINFO lifts the screen-size clamp,
 // WM_WINDOWPOSCHANGING pins every resize to the target; the game then recreates its swapchain at that size.
 static HWND g_gw = nullptr; static WNDPROC g_gw_old = nullptr; static int g_fw = 0, g_fh = 0;
+static uint32_t g_max_sc_w = 8192, g_max_sc_h = 8192;
 static void gw_outer(HWND h, int& ow, int& oh, int* ox = nullptr, int* oy = nullptr) {
     RECT r{0, 0, g_fw, g_fh}; AdjustWindowRectEx(&r, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE));
     ow = r.right - r.left; oh = r.bottom - r.top;
@@ -271,6 +291,7 @@ static bool gw_maprects(RECT& M, RECT& C) {
     CURSORINFO ci{sizeof(ci)}; if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return false;
     POINT o{0, 0}; if (!ClientToScreen(g_gw, &o)) return false; RECT cr; GetClientRect(g_gw, &cr);
     C = {o.x, o.y, o.x + cr.right, o.y + cr.bottom};
+    { const float k = g.menu_keep; if (k > 0.05f && k < 0.999f) { const LONG off = (LONG)(cr.bottom * (1.f - k) * 0.5f); C.top += off; C.bottom -= off; } }   // v1.2.1: cropped menu screen
     MONITORINFO mi{sizeof(mi)}; GetMonitorInfo(MonitorFromWindow(g_gw, MONITOR_DEFAULTTOPRIMARY), &mi);
     if (!IntersectRect(&M, &mi.rcMonitor, &C)) return false;
     return !EqualRect(&M, &C) && M.right > M.left + 16 && M.bottom > M.top + 16;
@@ -331,7 +352,17 @@ void load_ini() {
     g.pair_rate = GetPrivateProfileIntA("vr", "pair_rate", 0, f.c_str()) ? 1 : 0;
     g.mat_proj = GetPrivateProfileIntA("vr", "mat_proj", 1, f.c_str()) ? 1 : 0;
     { char fb[32] = {}; GetPrivateProfileStringA("vr", "force_window", "0", fb, sizeof(fb), f.c_str()); int fw = 0, fh = 0;
-      if (sscanf(fb, "%dx%d", &fw, &fh) == 2 && fw >= 640 && fh >= 480 && fw <= 4096 && fh <= 4096) { g_fw = fw; g_fh = fh; } else { g_fw = g_fh = 0; } }
+      if (sscanf(fb, "%dx%d", &fw, &fh) == 2 && fw >= 640 && fh >= 480 && fw <= 8192 && fh <= 8192) {
+          const uint32_t max_w = (g_max_sc_w >= 640 && g_max_sc_w < 8192) ? g_max_sc_w : 8192u;
+          const uint32_t max_h = (g_max_sc_h >= 480 && g_max_sc_h < 8192) ? g_max_sc_h : 8192u;
+          if (fw > (int)max_w || fh > (int)max_h) {
+              const int cw = fw > (int)max_w ? (int)max_w : fw;
+              const int ch = fh > (int)max_h ? (int)max_h : fh;
+              vlog("[win] force_window %dx%d exceeds maxSwapchain %ux%u -> clamped to %dx%d", fw, fh, max_w, max_h, cw, ch);
+              fw = cw; fh = ch;
+          }
+          g_fw = fw; g_fh = fh;
+      } else { g_fw = g_fh = 0; } }
     g.layer_eyefov = GetPrivateProfileIntA("vr", "layer_eyefov", 1, f.c_str()) ? 1 : 0;
     g.hud_mode = (int)GetPrivateProfileIntA("vr", "hud_mode", 1, f.c_str()) % 3;
     g.hud_dist_cm = (int)GetPrivateProfileIntA("vr", "hud_dist_cm", 150, f.c_str()); if (g.hud_dist_cm < 50 || g.hud_dist_cm > 500) g.hud_dist_cm = 150;
@@ -339,6 +370,9 @@ void load_ini() {
     auto clampi = [](int v, int lo, int hi, int d) { return v < lo || v > hi ? d : v; };
     g.dlss_fix = GetPrivateProfileIntA("vr", "dlss_fix", 1, f.c_str()) ? 1 : 0; dlss_set_mode(g.dlss_fix ? 3 : 0);
     vlog("[vr] dlss_fix=%d (1 = per-eye DLSS history + corrected motion vectors: removes stereo ghosting/halos)", g.dlss_fix);
+    g.menu_deg = clampi((int)GetPrivateProfileIntA("vr", "menu_deg", 60, f.c_str()), 20, 100, 60);
+    g.menu_shape = clampi((int)GetPrivateProfileIntA("vr", "menu_shape", 0, f.c_str()), 0, 3, 0);
+    vlog("[vr] menu screen: %d deg wide, shape %d (0 frame, 1 4:3, 2 16:10, 3 16:9)", g.menu_deg, g.menu_shape);
     g.post_sharp = clampi((int)GetPrivateProfileIntA("vr", "post_sharpen", 0, f.c_str()), 0, 100, 0);
     g.post_contrast = clampi((int)GetPrivateProfileIntA("vr", "post_contrast", 100, f.c_str()), 50, 200, 100);
     g.post_sat = clampi((int)GetPrivateProfileIntA("vr", "post_saturation", 100, f.c_str()), 0, 200, 100);
@@ -368,7 +402,7 @@ void save_ini() {
     w("yaw_sign", g.ys); w("pitch_sign", g.ps); w("roll_sign", g.rsg); w("pose_lag", g.lag); w("head_tracking", g.tracking);
     w("stereo", g.stereo); w("ipd_pct", g.ipd_pct);
     w("fov_axis", g.fov_axis); w("fov_override", g.fov_ovr); w("fov_pct", g.fov_pct); w("fov_mode", g.fov_mode); w("head_mode", g.head_mode); w("head_pos", g.head_pos); w("head_look", g.head_look); w("pair_lock", g.pair_lock); w("pair_rate", g.pair_rate); w("cam_dist_pct", g.cam_dist_pct); w("mat_proj", g.mat_proj); w("layer_eyefov", g.layer_eyefov); w("hud_mode", g.hud_mode); w("hud_dist_cm", g.hud_dist_cm); w("hud_sync", g.hud_sync);
-    w("dlss_fix", g.dlss_fix); w("post_sharpen", g.post_sharp); w("post_contrast", g.post_contrast); w("post_saturation", g.post_sat); w("post_brightness", g.post_bright);
+    w("dlss_fix", g.dlss_fix); w("menu_deg", g.menu_deg); w("menu_shape", g.menu_shape); w("post_sharpen", g.post_sharp); w("post_contrast", g.post_contrast); w("post_saturation", g.post_sat); w("post_brightness", g.post_bright);
     { char hb[16]; snprintf(hb, sizeof(hb), "0x%x", g.fov_off_ini); WritePrivateProfileStringA("vr", "fov_off", hb, f.c_str()); }
     save_keys(f.c_str());
     g.ini_mtime = ini_mtime();   // our own write: not a reload trigger
@@ -438,12 +472,13 @@ const char* key_name(int vk, char* buf) {
 #endif
 struct Act { const char* id; const char* def; };
 const Act kActs[kNumActs] = {
-    {"toggle_tracking", "Insert"}, {"recenter", "Home"}, {"yaw_sign", DEVKEY("PageUp")}, {"camobj_dump", DEVKEY("PageDown")},
-    {"roll_mode", DEVKEY("End")}, {"pose_lag", DEVKEY("Pause")}, {"stereo_mode", "ScrollLock"}, {"ipd_up", "Num+"}, {"ipd_down", "Num-"},
+    {"toggle_tracking", "Insert"}, {"recenter", "Home"}, {"yaw_sign", "None"}, {"camobj_dump", "None"},
+    {"roll_mode", "None"}, {"pose_lag", DEVKEY("Pause")}, {"stereo_mode", "ScrollLock"}, {"ipd_up", "Num+"}, {"ipd_down", "Num-"},
     {"fov_toggle", "Num*"}, {"ipd_reset", "Num0"}, {"ipd_up_alt", "]"}, {"ipd_down_alt", "["}, {"fov_fill_fit", "Num/"},
     {"head_look", "Num5"}, {"six_dof", "Num8"}, {"pitch_sign", "None"}, {"fov_hwbp", "None"},
     {"pair_lock", DEVKEY("Num7")}, {"pair_rate", DEVKEY("Num1")}, {"cam_closer", "Num4"}, {"cam_farther", "Num6"}, {"cam_reset", "Num3"},
-    {"hud_mode", "NumDel"}, {"sharpen", "Num9"}, {"dlss_mode", "Num1"}, {"s12_dump", DEVKEY("Num2")}};
+    {"hud_mode", "NumDel"}, {"sharpen", "Num9"}, {"dlss_mode", "Num1"}, {"s12_dump", DEVKEY("Num2")},
+    {"menu_bigger", "PageUp"}, {"menu_smaller", "PageDown"}, {"menu_shape", "End"}};
 void load_keys(const char* f) {
     char b[32];
     for (int i = 0; i < kNumActs; ++i) {
@@ -479,7 +514,7 @@ void live_reload() {   // vr.ini edited by EnshroudedVR-Config.exe or a text edi
     load_ini();
     if (!g.fov_off) g.fov_off = fo;   // runtime-derived FOV field: keep, or the override would flicker off for a frame
     if (hl != g.head_look || hp != g.head_pos) g.centered = false;
-    if (pl != g.pair_lock) { g.cvalid = false; g.Lpid = ~0ull; }
+    if (pl != g.pair_lock) { g.cvalid = false; g.Lpid = ~0ull; g.Lepoch = ~0ull; }
     if (st != g.stereo) g.evalid[0] = g.evalid[1] = false;
     vlog("[vr] vr.ini changed on disk -> settings reloaded");
     osd("Settings applied (IPD %d%%, camera %d%%)", g.ipd_pct, g.cam_dist_pct);
@@ -547,7 +582,7 @@ void hotkeys() {
                  osd("Camera distance %d%%", n); break; }
         case 22: g.cam_dist_pct = 100; beep_async(2); save_ini(); vlog("[vr] cam_dist_pct reset 100"); osd("Camera distance 100%%"); break;
         case 19: g.pair_rate = !g.pair_rate; beep_async(g.pair_rate ? 2 : 1); save_ini(); vlog("[vr] pair_rate %d", g.pair_rate); osd("Pair rate %s", g.pair_rate ? "ON" : "OFF"); break;
-        case 18: g.pair_lock = !g.pair_lock; g.cvalid = false; g.Lpid = ~0ull; beep_async(g.pair_lock ? 2 : 1); save_ini(); vlog("[vr] pair_lock %d", g.pair_lock); osd("Pair lock %s", g.pair_lock ? "ON" : "OFF"); break;
+        case 18: g.pair_lock = !g.pair_lock; g.cvalid = false; g.Lpid = ~0ull; g.Lepoch = ~0ull; beep_async(g.pair_lock ? 2 : 1); save_ini(); vlog("[vr] pair_lock %d", g.pair_lock); osd("Pair lock %s", g.pair_lock ? "ON" : "OFF"); break;
         case 23: g.hud_mode = (g.hud_mode + 1) % 3; beep_async(g.hud_mode + 1); save_ini();
 #ifndef EVR_PUBLIC
                  cap_arm();
@@ -557,6 +592,10 @@ void hotkeys() {
         case 24: { static const int lv[5] = {0, 25, 50, 75, 100}; int k = 0; while (k < 5 && lv[k] <= g.post_sharp) ++k;
                  g.post_sharp = k >= 5 ? 0 : lv[k]; beep_async(g.post_sharp ? 1 + g.post_sharp / 25 : 1); save_ini();
                  vlog("[vr] post_sharpen=%d", g.post_sharp); osd(g.post_sharp ? "Sharpening %d%%" : "Sharpening OFF", g.post_sharp); break; }
+        case 27: case 28: { int n = g.menu_deg + (i == 27 ? 5 : -5); n = n < 20 ? 20 : n > 100 ? 100 : n; g.menu_deg = n; beep_async(i == 27 ? 2 : 1); save_ini();
+                 vlog("[vr] menu_deg %d", n); osd("Menu screen %d deg", n); break; }
+        case 29: { static const char* nm[4] = {"square (full frame)", "4:3", "16:10", "16:9"}; g.menu_shape = (g.menu_shape + 1) % 4; beep_async(g.menu_shape + 1); save_ini();
+                 vlog("[vr] menu_shape %d", g.menu_shape); osd("Menu screen %s", nm[g.menu_shape]); break; }
         case 26: if (s12_dump_start(8)) { beep_async(1); osd("Camera dump (8 frames)"); } else { beep_async(5); } break;
         case 25: { if (!dlss_ok()) { beep_async(5); osd("DLSS hook unavailable (game uses FSR/other AA?)"); break; }
                  #ifdef EVR_PUBLIC
@@ -707,7 +746,14 @@ bool xr_init(const char* dir) {
     for (auto& j : cands) if ((ok = xr_try_runtime(d, j))) break;
     if (!ok) { vlog("[xr] no runtime with a connected headset -> flat mode"); return false; }
     if (getenv("EVR_XR_PROBE_ONLY")) { vlog("[xr] probe-only: stop after xrGetSystem"); xrDestroyInstance(g.inst); g.inst = XR_NULL_HANDLE; return false; }
-    XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES}; xrGetSystemProperties(g.inst, g.sys, &sp);
+    XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetSystemProperties(g.inst, g.sys, &sp))) {
+        g_max_sc_w = sp.graphicsProperties.maxSwapchainImageWidth;
+        g_max_sc_h = sp.graphicsProperties.maxSwapchainImageHeight;
+    } else {
+        g_max_sc_w = 8192;
+        g_max_sc_h = 8192;
+    }
     vlog("[xr] system '%s' vendor=%u maxSwapchain %ux%u layers=%u orientTracking=%d", sp.systemName, sp.vendorId,
          sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight, sp.graphicsProperties.maxLayerCount,
          sp.trackingProperties.orientationTracking);
@@ -856,7 +902,8 @@ bool make_xr_swapchain(const GameSc& s) {
     std::vector<XrSwapchainImageVulkanKHR> im2(n, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
     xrEnumerateSwapchainImages(g.xsc2, n, &n, (XrSwapchainImageBaseHeader*)im2.data());
     g.ximgs2.clear(); for (auto& i : im2) g.ximgs2.push_back(i.image);
-    g.evalid[0] = g.evalid[1] = false; g.cvalid = false; g.Lpid = ~0ull;
+    g.evalid[0] = g.evalid[1] = false; g.cvalid = false; g.Lpid = ~0ull; g.Lepoch = ~0ull;
+    ++g.psel_epoch;   // R2: XR swapchain recreation is a lifecycle boundary -> no sample or pair metadata crosses it
     g.xw = s.w; g.xh = s.h;
     vlog("[xr] XR swapchain %ux%u fmt %lld (%s), %u images", s.w, s.h, (long long)g.xfmt, g.xcopy ? "bitwise copy" : "blit", n);
     return true;
@@ -886,6 +933,14 @@ bool make_osd_resources() {
     vlog("[osd] resources: %ux%u swapchain, %u images", kOW, kOH, n);
     return true;
 }
+bool r4_read_f(uint64_t a, float* out, void*) { return seh_readf(a, out); }
+void r4_write_f(uint64_t a, float val, void*) { seh_writef(a, val); }
+void r4_set_render_fov(float val, void*) { camhook_set_render_fov(val); }
+void r4_set_write(int slot, uint32_t off, float val, void*) { camhook_set_write(slot, off, val); }
+const r4fov::Ops& r4_ops() {
+    static const r4fov::Ops ops = {&r4_read_f, &r4_write_f, &r4_set_render_fov, &r4_set_write, nullptr};
+    return ops;
+}
 // drop every per-frame override so the flat game looks vanilla (headset gone / session stopped / exception)
 void disengage(const char* why) {
     if (!g.engaged) return;
@@ -894,6 +949,11 @@ void disengage(const char* why) {
     camhook_set(0.f, 0.f, 0.f); camhook_set_eye(0.f); camhook_set_render_fov(0.f); camhook_set_pull(0.f);
     static const float I[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}; static const float Z[3] = {0, 0, 0};
     camhook_set_view(false, I, 0.f, Z, 0);
+    uint64_t hh = 0, obj = 0; camhook_stats(&hh, &obj);
+    const CamFields* cf = camhook_fields();
+    const uint32_t fov_off = g.fov_off ? g.fov_off : (cf ? cf->fov : 0u);
+    r4fov::on_disengage(g.r4_fov, obj, fov_off, r4_ops(), &g.fov_game);
+    g.fov_saved = g.r4_fov.has_snapshot ? g.r4_fov.orig_fov : 0.f;
     g.fov_written = false;
     vlog("[vr] disengaged (%s): camera/FOV/HUD back to the flat game", why);
 }
@@ -1045,6 +1105,16 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
     uint32_t gi = pi->pImageIndices[0];
     if (gi >= s.imgs.size() || !s.w) return VK_NULL_HANDLE;
     if (!g.xsc || g.xw != s.w || g.xh != s.h) if (!make_xr_swapchain(s)) { g.active = false; vlog("[xr] no usable XR swapchain -> flat mode"); return VK_NULL_HANDLE; }
+    {   // R2-EDGES: the observed game swapchain identity is the lifecycle signal. A boundary is an observed CHANGE of
+        // that identity: the first observation of the session only establishes the baseline, an unchanged handle is
+        // stable, and each real transition counts (A->B and B->A alike). A handle that was seen earlier but is not the
+        // one presented now is a DIFFERENT swapchain: its images and its pair metadata belong to the earlier epoch, so
+        // membership in a recent-handle set is not a lifecycle boundary and must not suppress the transition. The same
+        // native handle being reused without an observation is NOT detectable here; proving that needs a lifecycle hook,
+        // which is explicitly out of scope for this task.
+        const uint64_t h = (uint64_t)(uintptr_t)pi->pSwapchains[0];
+        if (r2ps::observe_swapchain(g.sclife, h)) ++g.psel_epoch;
+    }
 
     // S8a-2: is the image presented NOW the left half of a pair? (peek the frame-tag ring exactly as the tagging code below will)
     bool skip = false;
@@ -1078,6 +1148,9 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
     VkSemaphore out = VK_NULL_HANDLE;
     XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD}, cq{XR_TYPE_COMPOSITION_LAYER_QUAD}, hq{XR_TYPE_COMPOSITION_LAYER_QUAD}, oq{XR_TYPE_COMPOSITION_LAYER_QUAD};
     const XrCompositionLayerBaseHeader* layers[4]; uint32_t nl = 0;
+    r2ps::FrameDiag ud;        // R2-EDGES: THIS present's projection decision (frame-local, the end path commits it once)
+    ud.mat_proj = g.mat_proj;  // the requested flag and the aspect are bound to the decision they were made under,
+    ud.aspect = s.h ? float(s.w) / float(s.h) : 0.f;   // never re-read from the counters at print time
     XrCompositionLayerProjection pl{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     float cx = 0, cy = 0, mpp = 0;
@@ -1148,39 +1221,36 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
           }
           if (tu > 0.3f && tu < 4.f && tr > 0.3f && tr < 4.f) { g.hmd_tu = tu; g.hmd_tr = tr; if (!g.hmd_fov_ok) { g.hmd_fov_ok = true;
               vlog("[vr] HMD fov: up/down tan %.3f (%.1f deg V), left/right tan %.3f (%.1f deg H)", tu, 2 * atanf(tu) * 57.3f, tr, 2 * atanf(tr) * 57.3f); } }
-          uint64_t hh, obj; camhook_stats(&hh, &obj); float gf, ga;
+          uint64_t hh = 0, obj = 0; camhook_stats(&hh, &obj); float ga = 0.f;
           const CamFields* cf = camhook_fields();
           if (!g.fov_off && cf && cf->fov) { g.fov_off = cf->fov; vlog("[vr] fov field +0x%x (build %s), aspect +0x%x", cf->fov, cf->build, cf->aspect); }
           if (cf && cf->aspect && obj && seh_readf(obj + cf->aspect, &ga) && ga > 0.5f && ga < 4.f) g.faspect = ga;
-          if (g.fov_off && obj && seh_readf(obj + g.fov_off, &gf) && gf > 0.3f && gf < 2.8f && !g.fov_ovr) {
-              if (fabsf(gf - g.fov_game) > 1e-4f) vlog("[vr] game fov %.4f rad (%.1f deg)", gf, gf * 57.29578f);
-              g.fov_game = gf; }
           float want = 0.f;
           if (g.fov_ovr && g.fov_off && g.hmd_fov_ok) {
               float k = g.fov_pct / 100.f;   // fill the HMD vertically; H-axis field -> scale by the render aspect
               // game FOV is VERTICAL (run 21+ stable projection). FILL: vertical = HMD; FIT: horizontal = HMD (16:9 -> bands top/bottom)
               const float ra = g.faspect > 0.5f ? g.faspect : 1.7778f;
               want = g.fov_axis ? 2.f * atanf(g.hmd_tr * k / ra) : 2.f * atanf(g.hmd_tu * k);
-              if (want > 2.7f) want = 2.7f;
-              if (!g.fov_written) g.fov_saved = g.fov_game;
-              if (camhook_fov_ok()) camhook_set_render_fov(want);   // S8b: the renderer's copy; CamObj fields untouched
-              else { camhook_set_write(0, g.fov_off, want);
-              if (obj) {
-                  seh_writef(obj + g.fov_off, want);
-                  if (g.fov_mode && cf && cf->fov == g.fov_off) {
-                      if (cf->fov_deg_setting) { camhook_set_write(1, cf->fov_deg_setting, want * 57.29578f); seh_writef(obj + cf->fov_deg_setting, want * 57.29578f); }
-                      for (uint32_t co : cf->fov_copies) if (co) seh_writef(obj + co, want);
-                  }
-              } }
-          } else if (g.fov_written) {   // restore the game's value once after override off
-              const float rv = g.fov_saved > 0.3f ? g.fov_saved : 1.3963f; g.fov_game = rv; camhook_set_render_fov(0.f);
-              if (obj && g.fov_off) { seh_writef(obj + g.fov_off, rv); if (cf && cf->fov == g.fov_off) {
-                  if (cf->fov_deg_setting) seh_writef(obj + cf->fov_deg_setting, rv * 57.29578f);
-                  for (uint32_t co : cf->fov_copies) if (co) seh_writef(obj + co, rv); } }
-              camhook_set_write(0, 0, 0.f); camhook_set_write(1, 0, 0.f); g.fov_written = false;
+              if (std::isfinite(want) && want > 2.7f) want = 2.7f;
           }
-          if (want > 0.f) g.fov_written = true;
-          g.hfov[hs] = want > 0.f ? want : g.fov_game; }
+          r4fov::Input rin;
+          rin.fov_ovr = (g.fov_ovr != 0);
+          rin.hmd_fov_ok = g.hmd_fov_ok;
+          rin.camhook_fov_ok = camhook_fov_ok();
+          rin.obj = obj;
+          rin.fov_off = g.fov_off;
+          rin.want = want;
+          rin.fov_mode = g.fov_mode;
+          rin.cf_matches_fov_off = (cf != nullptr && cf->fov == g.fov_off);
+          rin.cf_deg_off = cf ? cf->fov_deg_setting : 0u;
+          if (cf) for (int ci = 0; ci < 3; ++ci) rin.cf_copy_offs[ci] = cf->fov_copies[ci];
+          const float prev_game_fov = g.fov_game;
+          const r4fov::StepResult res = r4fov::step(g.r4_fov, rin, r4_ops(), &g.fov_game);
+          if (fabsf(g.fov_game - prev_game_fov) > 1e-4f)
+              vlog("[vr] game fov %.4f rad (%.1f deg)", g.fov_game, g.fov_game * 57.29578f);
+          g.fov_saved = g.r4_fov.has_snapshot ? g.r4_fov.orig_fov : 0.f;
+          g.fov_written = res.override_active;
+          g.hfov[hs] = res.effective_fov > 0.f ? res.effective_fov : g.fov_game; }
         if (g.rsg == 0) {   // roll not sent to the game -> image pose without roll; compositor counter-rotates for real head roll
             float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f), cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
             XrQuaternionf q{cy * sp, sy * cp, -sy * sp, cy * cp};   // Ry(yaw) * Rx(pitch)
@@ -1228,9 +1298,21 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
     std::vector<VkImage>& timgs = eye_img == 1 ? g.ximgs1 : (pmode && (pid & 1)) ? g.ximgs2 : g.ximgs;
     { uint64_t eh = camhook_eye_hits(); if (g.hook_ok && camhook_eye_ok() && track && eh == g.eye_hits_prev) g.eye_anom++; g.eye_calls += eh - g.eye_hits_prev; g.eye_hits_prev = eh; }
     g.fovy = g.hfov[us] > 0.f ? g.hfov[us] : g.fov_game;
-    { uint64_t pd = camhook_proj_dst(); float m00 = 0.f, m11 = 0.f;   // S8b-3: the frustum the GPU actually used (perspective 0xf4e5e0: m00 @+0, m11 @+0x14)
-      if (pd && seh_readf(pd + 0x00, &m00) && seh_readf(pd + 0x14, &m11) && fabsf(m00) > 0.1f && fabsf(m11) > 0.1f && fabsf(m00) < 20.f && fabsf(m11) < 20.f) {
-          g.mat_tr = 1.f / fabsf(m00); g.mat_tu = 1.f / fabsf(m11); } }
+    // R2: a menu / flat-screen transition is a local lifecycle epoch — nothing observed before it is reused after it.
+    if (!g.psel_cur_init) { g.psel_cur_init = true; g.psel_cur = cur; }
+    else if (cur != g.psel_cur) { g.psel_cur = cur; ++g.psel_epoch; }
+    {   // R2: ONE decision for the projection layer and for the diagnostic. Lifecycle epoch, counter regression, requested
+        // off and an unchanged count are classified BEFORE any game memory is touched, so a warmed count costs no read and
+        // a boundary or a wrap can never be re-read as a fresh observation. The matrix is read under SEH only on a new hit
+        // (perspective 0xf4e5e0: m00 @+0, m11 @+0x14) — a plausible sample is still not proof of image/pixel association
+        // or coherence for the presented frame.
+        const uint64_t pgh = camhook_proj_hits(), pd = camhook_proj_dst(); float m00 = 0.f, m11 = 0.f; bool rd = false;
+        if (pd && r2ps::should_read(g.psel, pgh, g.psel_epoch, g.mat_proj != 0))
+            rd = seh_readf(pd + 0x00, &m00) && seh_readf(pd + 0x14, &m11);
+        r2ps::Input pin; pin.hits = pgh; pin.dst = pd; pin.read_ok = rd; pin.m00 = m00; pin.m11 = m11;
+        pin.requested = g.mat_proj != 0; pin.epoch = g.psel_epoch; pin.fovy = g.fovy;
+        pin.aspect = s.h > 0 ? float(s.w) / float(s.h) : 0.f;
+        g.psel_out = r2ps::select(g.psel, pin); }
     // S7b: UI pass -> HUD quad only while the world is a projection layer (menus/inventory with cursor stay in the flat screen)
     const bool hud_on = g.hud_mode && proj && !cur && g.view && make_hud(s);
     g_hud_redirect.store(hud_on ? 1 : 0, std::memory_order_release);
@@ -1328,9 +1410,17 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
                 } else cupload = false;
             }
             p_vkEndCommandBuffer(sl.cb);
-            std::vector<VkPipelineStageFlags> st(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            // R3: the wait-destination scope names the stage of the first consumer THIS command buffer records. The
+            // transfer copy is always recorded; the compute dispatch only when `post` (the recorded fact above) is
+            // true, never when post_wanted() merely asks for it. N==0 becomes an explicit zero-waits shape (count 0,
+            // null list, null mask) instead of a mask the API would not read; that shape is not evidence of a
+            // finished producer.
+            std::vector<VkPipelineStageFlags> st(pi->waitSemaphoreCount, r3ws::kTransfer);
+            const r3ws::Plan<VkSemaphore> wsrc = r3ws::plan(pi->waitSemaphoreCount, pi->pWaitSemaphores, post,
+                                                           st.empty() ? nullptr : st.data(), st.size());
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.waitSemaphoreCount = pi->waitSemaphoreCount; si.pWaitSemaphores = pi->pWaitSemaphores; si.pWaitDstStageMask = st.data();
+            si.waitSemaphoreCount = wsrc.wait_count; si.pWaitSemaphores = wsrc.wait_sems;
+            si.pWaitDstStageMask = wsrc.wait_mask;
             si.commandBufferCount = 1; si.pCommandBuffers = &sl.cb; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &sl.sem;
             VkResult vr = p_vkQueueSubmit(q, 1, &si, sl.fence);
             if (vr == VK_SUCCESS) { out = sl.sem; g_out_sem = out; } else vlog("[xr] copy submit failed %d", vr);
@@ -1342,30 +1432,58 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
             if (out) {
                 quad.layerFlags = 0; quad.space = g.local; quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 quad.subImage.swapchain = g.xsc; quad.subImage.imageRect = {{0, 0}, {(int32_t)s.w, (int32_t)s.h}};
-                const float sh = kScreenH, sw = kScreenH * float(s.w) / float(s.h);
-                if (proj) {   // mono: same game image for both eyes, at the head pose it was rendered with, game's frustum
-                    const float asp = float(s.w) / float(s.h);   // render aspect (swapchain); game aspect field logged as faspect
-                    float tu = tanf(g.fovy * 0.5f), tr = tu * asp;   // fovy is always the vertical render FOV
-                    if (g.mat_proj && g.mat_tu > 0.f) { tu = g.mat_tu; tr = g.mat_tr; }   // trust the game's own projection matrix
-                    if (pmode) {   // S8a: only complete pairs (same head pose for L and R) reach the compositor
-                        XrPosef ep; ep.orientation = g.hist[us][0].pose.orientation; ep.position = g.hist[us][eye_img].pose.position;
+                // v1.2.1: menu screen = menu_deg wide at kScreenDist; optional centre crop to a wide shape (frame pixels keep their size)
+                static const float kShapeA[4] = {0.f, 4.f / 3.f, 16.f / 10.f, 16.f / 9.f};
+                int ch = (int)s.h, cy0 = 0;
+                { const float A = kShapeA[g.menu_shape]; if (A > 0.f) { int c = (int)lroundf(float(s.w) / A); if (c < (int)s.h && c > 16) { ch = c & ~1; cy0 = ((int)s.h - ch) / 2; } } }
+                g.menu_keep = float(ch) / float(s.h);
+                const float sw = 2.f * kScreenDist * tanf(float(g.menu_deg) * 0.5f * 3.14159265f / 180.f), sh = sw * float(ch) / float(s.w);
+                if (proj) {   // mono: same game image for both eyes, at the head pose it was rendered with, selector frustum
+                    // R2: one fixed order. (1) pose/pair bookkeeping runs FIRST, so a frustum that cannot be chosen can never
+                    // skip the L/R store, the pair completion or the XR release/end path below. (2) r2ps::pair_frame() stores
+                    // the metadata of a pair that completes on THIS present and only then returns the frustum that governs
+                    // THIS submission, so the right eye that completes B submits B — not the angles of the pair it replaced.
+                    // (3) if the governing frustum is unusable the projection layer is not built at all: no stale value, no
+                    // substituted quad, no relabelling of a completed pair with a newer observation (the copy above and the
+                    // out/Present semaphore stay exactly as they are).
+                    // R2-EDGES: the stored left image carries the epoch it was observed in. A right image whose pid still
+                    // matches an L from BEFORE a boundary may not complete that pair: pair_frame() stores unusable metadata
+                    // and this present is refused, while the engine's own pid/cvalid bookkeeping below is left as it was.
+                    const bool engine_valid_before = g.cvalid;
+                    XrPosef ep{};   // pose of this image when it is one eye of a pair
+                    if (pmode) {
+                        ep.orientation = g.hist[us][0].pose.orientation; ep.position = g.hist[us][eye_img].pose.position;
                         g.stereo_frames++;
-                        if (eye_img == 0) { g.Lpid = pid; g.Lsc = tsc; g.Lpose = ep; }
-                        else if (g.Lpid == pid) { g.cLsc = g.Lsc; g.cLpose = g.Lpose; g.cRpose = ep; g.cvalid = true; g.pairs_ok++; }
-                        else g.pairs_broken++;
-                        if (g.cvalid) {
-                            if (eye_img == 0) g.pair_holds++;
-                            for (int e = 0; e < 2; ++e) {
-                                pv[e].pose = e == 0 ? g.cLpose : g.cRpose;
-                                pv[e].fov = {-atanf(tr), atanf(tr), atanf(tu), -atanf(tu)};
-                                pv[e].subImage.swapchain = e == 0 ? g.cLsc : g.xsc1;
-                                pv[e].subImage.imageRect = {{0, 0}, {(int32_t)s.w, (int32_t)s.h}};
-                            }
-                            pl.space = g.local; pl.viewCount = 2; pl.views = pv;
-                            layers[nl++] = (XrCompositionLayerBaseHeader*)&pl; g.proj_frames++;
-                            goto layers_done;
+                        if (eye_img == 0) { g.Lpid = pid; g.Lsc = tsc; g.Lpose = ep; g.Lepoch = g.psel_epoch; }
+                    }
+                    r2ps::PairIn pin; pin.pmode = pmode; pin.eye = eye_img; pin.pid = pid; pin.lpid = g.Lpid;
+                    pin.l_epoch = g.Lepoch;   // the epoch that stored left image was observed in, not this present's
+                    pin.engine_valid = engine_valid_before; pin.epoch = g.psel_epoch; pin.cur = g.psel_out;
+                    const r2ps::PairOut pch = r2ps::pair_frame(g.cpair, pin);
+                    if (pmode) {
+                        // The engine's association rule is unchanged: a matching pid completes the engine's pair. Only the
+                        // projection metadata is epoch-bound, so a stale-epoch completion still updates no projection.
+                        if (pch.engine_pair) { g.cLsc = g.Lsc; g.cLpose = g.Lpose; g.cRpose = ep; g.cvalid = true; g.pairs_ok++; }
+                        else if (pch.broken) g.pairs_broken++;
+                        if (eye_img == 0 && g.cvalid) g.pair_holds++;
+                    }
+                    if (!pch.usable) {   // a frustum was required and none is usable -> suppress this submission, say why
+                        r2ps::layer_refused(ud, pch); goto layers_done;
+                    }
+                    const float tu = pch.tan_u, tr = pch.tan_r;
+                    if (pmode && pch.from_pair) {   // S8a: a complete pair governs — it keeps its OWN frustum by value
+                        for (int e = 0; e < 2; ++e) {
+                            pv[e].pose = e == 0 ? g.cLpose : g.cRpose;
+                            pv[e].fov = {-atanf(tr), atanf(tr), atanf(tu), -atanf(tu)};
+                            pv[e].subImage.swapchain = e == 0 ? g.cLsc : g.xsc1;
+                            pv[e].subImage.imageRect = {{0, 0}, {(int32_t)s.w, (int32_t)s.h}};
                         }
-                        // no complete pair yet: fall through to the per-eye path (left image lives in tsc)
+                        pl.space = g.local; pl.viewCount = 2; pl.views = pv;
+                        layers[nl++] = (XrCompositionLayerBaseHeader*)&pl; g.proj_frames++;
+                        r2ps::layer_built(ud, pch, tu, tr);
+                        goto layers_done;
+                    }
+                    if (pmode) {   // S8a: no complete pair yet — per-eye path (left image lives in tsc)
                         g.epose[eye_img] = ep; g.evalid[eye_img] = true;
                         for (int e = 0; e < 2; ++e) {
                             int se = g.evalid[e] ? e : eye_img;
@@ -1376,6 +1494,7 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
                         }
                         pl.space = g.local; pl.viewCount = 2; pl.views = pv;
                         layers[nl++] = (XrCompositionLayerBaseHeader*)&pl; g.proj_frames++;
+                        r2ps::layer_built(ud, pch, tu, tr);
                         goto layers_done;
                     }
                     if (eye_img >= 0) {   // S6: this image is one eye; the other eye keeps its last image + pose
@@ -1393,12 +1512,14 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
                     }
                     pl.space = g.local; pl.viewCount = 2; pl.views = pv;
                     layers[nl++] = (XrCompositionLayerBaseHeader*)&pl; g.proj_frames++;
+                    r2ps::layer_built(ud, pch, tu, tr);
                     goto layers_done;
                 }
                 quad.pose.orientation.w = 1.f; quad.pose.position = {0.f, 0.f, -kScreenDist};   // 2 m in front of the start pose
-                quad.size = {sw, sh};                                                     // ~62 deg wide virtual screen
+                quad.size = {sw, sh}; quad.subImage.imageRect = {{0, cy0}, {(int32_t)s.w, ch}};
                 layers[nl++] = (XrCompositionLayerBaseHeader*)&quad;
-                if (cur && g.cready) {
+                mpp = sw / float(s.w); cy -= float(cy0);
+                if (cur && g.cready && cy > -kCur && cy < float(ch)) {
                     const float half = kCur * mpp * 0.5f;
                     cq.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                     cq.space = g.local; cq.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1480,7 +1601,8 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
     XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
     ei.displayTime = fs.predictedDisplayTime; ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     ei.layerCount = nl; ei.layers = layers;
-    if (!skip) { XRCHK(xrEndFrame(g.sess, &ei)); g.xr_ends++; }
+    if (!skip) { const XrResult efr = XRCHK(xrEndFrame(g.sess, &ei)); ++g.xr_ends;
+        r2ps::commit(g.u, ud, efr == XR_SUCCESS, efr == XR_FRAME_DISCARDED); }   // R2-EDGES: the ONE commit; a skipped present commits nothing
     g.frames++;
     double t = now_s();
     if (t - g.t_stat >= 5.0) {
@@ -1523,10 +1645,30 @@ static VkSemaphore xr_on_present_impl(VkQueue q, const VkPresentInfoKHR* pi) {
                                                  (unsigned long long)(hp - hp_prev), (unsigned long long)(g.hud_copies - hc_prev), (unsigned long long)g.hud_skips, g.hready);
             hp_prev = hp; hc_prev = g.hud_copies; }
           { static uint64_t ph_prev = 0; uint64_t ph = camhook_proj_hits();
-            if (g.t_stat > 0) vlog("[vr] projection hook calls %llu; GPU matrix: tanU %.4f tanR %.4f (V %.1f H %.1f deg, aspect %.4f) vs swapchain aspect %.4f; layer uses %s",
-                                   (unsigned long long)(ph - ph_prev), g.mat_tu, g.mat_tr, 2 * atanf(g.mat_tu) * 57.29578f, 2 * atanf(g.mat_tr) * 57.29578f,
-                                   g.mat_tu > 0.f ? g.mat_tr / g.mat_tu : 0.f, g.xh ? float(g.xw) / float(g.xh) : 0.f, g.mat_proj ? "MATRIX" : "fov*aspect");
-            ph_prev = ph;
+            // R2-EDGES: everything below is the ONE committed sample — the last layer actually submitted with ordinary
+            // XR_SUCCESS — so a skip, a refused decision or a failed/discarded end can never be reported as submitted.
+            if (g.t_stat > 0 && g.u.layers)
+                vlog("[vr] projection hook calls %llu; last successfully submitted projection (PRE-CROP, base symmetric): source=%s reason=%s (%s%s), tanU %.4f tanR %.4f (V %.1f H %.1f deg, aspect %.4f) vs swapchain aspect %.4f; layers submitted %llu, presents with no usable frustum %llu, layers built but not submitted (failed/discarded) %llu; mat_proj requested=%d at that decision (a plausible sample is not pixel proof)",
+                                   (unsigned long long)(ph - ph_prev), r2ps::source_name(g.u.source), r2ps::reason_name(g.u.reason),
+                                   g.u.fresh ? "fresh producer hit" : "no fresh hit",
+                                   r2ps::pair_label(g.u.from_pair, g.u.complete, g.u.hold),
+                                   g.u.tan_u, g.u.tan_r, 2 * atanf(g.u.tan_u) * 57.29578f, 2 * atanf(g.u.tan_r) * 57.29578f,
+                                   g.u.tan_u > 0.f ? g.u.tan_r / g.u.tan_u : 0.f, g.u.aspect,
+                                   (unsigned long long)g.u.layers, (unsigned long long)g.u.no_frustum,
+                                   (unsigned long long)g.u.submit_fail, g.u.mat_proj);
+            else if (g.t_stat > 0 && g.u.no_frustum)   // a frustum was required and none was usable: NOT a menu/FOV statement
+                vlog("[vr] projection hook calls %llu; no projection layer built for %llu present(s) that required a frustum: the decision was unusable (last: source=%s reason=%s%s); layers built but not submitted (failed/discarded) %llu",
+                                   (unsigned long long)(ph - ph_prev), (unsigned long long)g.u.no_frustum,
+                                   r2ps::source_name(g.u.refuse_source), r2ps::reason_name(g.u.refuse_reason),
+                                   r2ps::pair_refuse_note(g.u.refuse_pair), (unsigned long long)g.u.submit_fail);
+            else if (g.t_stat > 0 && g.u.submit_fail)   // layers were built but none was submitted: no sample to report
+                vlog("[vr] projection hook calls %llu; no projection layer successfully submitted this period: %llu built layer(s) failed or were discarded (%s)",
+                                   (unsigned long long)(ph - ph_prev), (unsigned long long)g.u.submit_fail,
+                                   g.u.last_discarded ? "last one was XR_FRAME_DISCARDED" : "last one failed");
+            else if (g.t_stat > 0)   // no projection layer was required at all in this period
+                vlog("[vr] projection hook calls %llu; no projection layer this period (no projection present: menu/flat screen, no copied image or tracking not engaged)",
+                                   (unsigned long long)(ph - ph_prev));
+            g.u.layers = 0; g.u.no_frustum = 0; g.u.submit_fail = 0; ph_prev = ph;
             static uint64_t sh_prev = 0; uint64_t sh = camhook_src_hits();
             if (g.t_stat > 0) vlog("[vr] fov-source hook calls %llu", (unsigned long long)(sh - sh_prev)); sh_prev = sh; }
           { static uint64_t fh_prev = 0; uint64_t fh = camhook_fov_hits();
